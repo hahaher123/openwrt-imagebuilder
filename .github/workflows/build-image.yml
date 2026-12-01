@@ -276,8 +276,10 @@ jobs:
           cd ib
           base="$(dirname "$IB_URL")"
           echo "GET ${base}/${IB_NAME}"
-          curl -fSL --retry 3 --retry-delay 5 -o "$IB_NAME" "${base}/${IB_NAME}"
-          curl -fSL --retry 3 --retry-delay 5 -o sha256sums "${base}/sha256sums"
+          # --retry-all-errors：curl 默认只重试 408/429/5xx，镜像站与 GitHub
+          # 资产 CDN 实测会返非标准码（如 618），不加这个一次命中就整轮失败。
+          curl -fSL --retry 3 --retry-delay 5 --retry-all-errors -o "$IB_NAME" "${base}/${IB_NAME}"
+          curl -fSL --retry 3 --retry-delay 5 --retry-all-errors -o sha256sums "${base}/sha256sums"
 
           expected="$(awk -v f="$IB_NAME" '$2 == f || $2 == "*" f { print $1 }' sha256sums)"
           actual="$(sha256sum "$IB_NAME" | cut -d' ' -f1)"
@@ -550,7 +552,7 @@ jobs:
 
           api="https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest"
           # 带 token 查 API：匿名额度只有 60 次/小时，构建频繁时会被打空。
-          tag="$(curl -fsSL --retry 3 --retry-delay 5 \
+          tag="$(curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors \
                    -H "Authorization: Bearer ${GH_TOKEN}" \
                    -H "Accept: application/vnd.github+json" \
                    "$api" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
@@ -561,9 +563,11 @@ jobs:
           echo "v2ray-rules-dat 最新发布: ${tag}"
 
           base="https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${tag}"
+          # 2026-12-01 实战：geosite.dat 撞到 CDN 返回 HTTP 618（非标准码），
+          # curl 默认重试集不含 618 ⇒ 单次命中即整轮失败。--retry-all-errors 兜住。
           for f in geoip.dat geosite.dat; do
-            curl -fSL --retry 3 --retry-delay 5 -o "${dst}/${f}" "${base}/${f}"
-            curl -fSL --retry 3 --retry-delay 5 -o "${dst}/${f}.sha256sum" "${base}/${f}.sha256sum"
+            curl -fSL --retry 3 --retry-delay 5 --retry-all-errors -o "${dst}/${f}" "${base}/${f}"
+            curl -fSL --retry 3 --retry-delay 5 --retry-all-errors -o "${dst}/${f}.sha256sum" "${base}/${f}.sha256sum"
 
             # 官方给的是 `<hash>  <name>` 一行。不直接用 sha256sum -c：
             # 万一其中文件名与资产名不一致，-c 会找不到文件而误报失败。
