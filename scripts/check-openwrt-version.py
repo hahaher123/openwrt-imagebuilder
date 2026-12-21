@@ -4,7 +4,8 @@
 设计目的：把「每次出镜像前人工查官方版本」这一步自动化，杜绝用旧版本构建。
 
 用法（在 openwrt-imagebuilder 仓库根目录执行）：
-    python scripts/check-openwrt-version.py              # 只检查，打印结论
+    python scripts/check-openwrt-version.py              # 只检查，打印结论（arch 取 build.conf）
+    python scripts/check-openwrt-version.py --arch r2s   # 校验 r2s 目标的产物就绪（rockchip/armv8）
     python scripts/check-openwrt-version.py --apply      # 同 series 有新补丁版时自动写回 build.conf
     python scripts/check-openwrt-version.py --json       # 机器可读输出（供上层脚本消费）
 
@@ -97,17 +98,34 @@ def downloads_latest():
     return max(found, key=lambda s: tuple(int(x) for x in s.split(".")))
 
 
-def artifacts_ready(ver):
-    """校验目标版本的关键产物都可达（HEAD 请求，只看 HTTP 200）。"""
+def read_arch_conf(path):
+    """读取 config/<arch>.conf 里的 target 三元组与 IB 包名 tag。"""
+    with io.open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    vals = {}
+    for key in ("CONF_ARCH", "TARGET", "SUBTARGET", "ARCH_PACKAGES", "IB_ARCH_TAG", "IB_HOST_TAG"):
+        m = re.search(r'^%s="([^"]+)"' % key, text, re.M)
+        vals[key] = m.group(1) if m else None
+    missing = [k for k, v in vals.items() if not v]
+    if missing:
+        raise SystemExit("config %s missing: %s" % (path, ", ".join(missing)))
+    return vals
+
+
+def artifacts_ready(ver, arch_conf):
+    """校验目标版本的产物都可达（HEAD 请求，只看 HTTP 200）。arch_conf 来自 config/<arch>.conf。"""
     # 25.12 起包源是 apk：索引按 feed 分目录，文件名是 Packages.manifest
     # （不是旧 opkg 的 Packages.gz，也不是 APKINDEX.tar.gz）。
+    t = arch_conf["TARGET"]
+    st = arch_conf["SUBTARGET"]
+    apk_arch = arch_conf["ARCH_PACKAGES"]
+    ib_name = "openwrt-imagebuilder-%s-%s.%s.tar.zst" % (
+        ver, arch_conf["IB_ARCH_TAG"], arch_conf["IB_HOST_TAG"])
+    target_base = f"https://downloads.openwrt.org/releases/{ver}/targets/{t}/{st}"
     checks = {
-        "imagebuilder": (
-            f"https://downloads.openwrt.org/releases/{ver}/targets/x86/64/"
-            f"openwrt-imagebuilder-{ver}-x86-64.Linux-x86_64.tar.zst"
-        ),
-        "sha256sums": f"https://downloads.openwrt.org/releases/{ver}/targets/x86/64/sha256sums",
-        "packages": f"https://downloads.openwrt.org/releases/{ver}/packages/x86_64/base/Packages.manifest",
+        "imagebuilder": f"{target_base}/{ib_name}",
+        "sha256sums": f"{target_base}/sha256sums",
+        "packages": f"https://downloads.openwrt.org/releases/{ver}/packages/{apk_arch}/base/Packages.manifest",
     }
     result = {}
     for name, url in checks.items():
@@ -146,6 +164,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true", help="同 series 有新补丁版时自动写回 build.conf")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument("--arch", default=None,
+                    help="构建目标（如 x86_64 / r2s），默认读 build.conf 的 ARCH；产物就绪按 config/<arch>.conf 校验")
     ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                     help="imagebuilder 仓库根目录（默认脚本上级目录）")
     args = ap.parse_args()
@@ -153,7 +173,15 @@ def main():
     conf_path = os.path.join(args.repo, "config", "build.conf")
     current, conf_text = read_build_conf(conf_path)
 
-    out = {"current": current, "gh": None, "downloads": None, "latest": None,
+    # 目标：--arch 优先，否则用 build.conf 的 ARCH
+    with io.open(conf_path, encoding="utf-8") as fh:
+        arch_current = re.search(r'^ARCH="([^"]+)"', fh.read(), re.M)
+    arch = args.arch or (arch_current.group(1) if arch_current else None)
+    if not arch:
+        raise SystemExit("no arch: --arch not given and build.conf has no ARCH")
+    arch_conf = read_arch_conf(os.path.join(args.repo, "config", arch + ".conf"))
+
+    out = {"current": current, "arch": arch, "gh": None, "downloads": None, "latest": None,
            "artifacts": None, "verdict": None, "detail": ""}
 
     try:
@@ -179,7 +207,7 @@ def main():
 
     latest = out["gh"]
     out["latest"] = latest
-    out["artifacts"] = artifacts_ready(latest)
+    out["artifacts"] = artifacts_ready(latest, arch_conf)
 
     if not all(out["artifacts"].values()):
         out["verdict"] = "not-ready"
@@ -217,7 +245,7 @@ def _emit(out, as_json):
     if as_json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
-        print("current   : %s" % out["current"])
+        print("current   : %s  (arch=%s)" % (out["current"], out.get("arch", "?")))
         print("latest    : %s" % out["latest"])
         print("github    : %s" % out["gh"])
         print("downloads : %s" % out["downloads"])
